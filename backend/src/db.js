@@ -1,6 +1,5 @@
 const path = require('path');
 const fs = require('fs');
-const { createClient } = require('@libsql/client');
 
 const isVercel = !!process.env.VERCEL || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
 
@@ -8,34 +7,79 @@ const isVercel = !!process.env.VERCEL || !!process.env.AWS_LAMBDA_FUNCTION_NAME;
 const dbUrl = process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || process.env.DATABASE_URL;
 const authToken = process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN || process.env.DATABASE_AUTH_TOKEN;
 
-let client;
+let client = null;
+let configError = null;
 
 if (dbUrl) {
   console.log(`Connecting to hosted persistent database: ${dbUrl.replace(/\/\/.*@/, '//***@')}`);
+  // Use @libsql/client/web for remote libsql/https URLs (pure JS, zero native binaries for Vercel serverless)
+  const { createClient } = require('@libsql/client/web');
   client = createClient({
     url: dbUrl,
     authToken: authToken || undefined
   });
+} else if (isVercel) {
+  console.error('FATAL CONFIGURATION ERROR: TURSO_DATABASE_URL is missing in Vercel environment variables.');
+  configError = new Error(
+    'Database not configured: Add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in Vercel Project Settings > Environment Variables, then redeploy.'
+  );
+  configError.status = 500;
 } else {
-  // Local fallback: use persistent file-based SQLite database
-  const localDir = isVercel ? '/tmp' : path.resolve(__dirname, '..');
+  // Local development fallback: persistent file-based SQLite database
+  const { createClient } = require('@libsql/client');
+  const localDir = path.resolve(__dirname, '..');
   if (!fs.existsSync(localDir)) {
     try { fs.mkdirSync(localDir, { recursive: true }); } catch (e) {}
   }
   const localDbPath = path.join(localDir, 'egg_trade.db');
   console.log(`No remote database URL configured. Using local SQLite at: ${localDbPath}`);
-  if (isVercel) {
-    console.warn('WARNING: Running on Vercel without TURSO_DATABASE_URL. Serverless instances will use ephemeral /tmp storage. Add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN to Vercel Environment Variables for persistence.');
-  }
   client = createClient({
     url: `file:${localDbPath}`
   });
 }
 
-// Ensure schema and idempotent initial seed
+function createStatement(executor, sql, waitInit) {
+  return {
+    async get(...params) {
+      if (waitInit) await waitInit();
+      const args = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      const res = await executor.execute({ sql, args });
+      if (!res.rows || res.rows.length === 0) return null;
+      return { ...res.rows[0] };
+    },
+    async all(...params) {
+      if (waitInit) await waitInit();
+      const args = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      const res = await executor.execute({ sql, args });
+      return res.rows.map((row) => ({ ...row }));
+    },
+    async run(...params) {
+      if (waitInit) await waitInit();
+      const args = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+      const res = await executor.execute({ sql, args });
+      return {
+        changes: Number(res.rowsAffected || 0),
+        lastInsertRowid: Number(res.lastInsertRowid || 0)
+      };
+    }
+  };
+}
+
+// Raw un-gated DB wrapper used during initDatabase() / seeding to avoid circular ensureInitialized() deadlocks
+const rawDb = {
+  prepare: (sql) => createStatement(client, sql, null),
+  async exec(sql) {
+    return client.executeMultiple(sql);
+  }
+};
+
 let initPromise = null;
 
 async function initDatabase() {
+  if (configError) {
+    throw configError;
+  }
+
   try {
     // 1. Create tables and indexes if they do not exist
     await client.executeMultiple(`
@@ -100,7 +144,7 @@ async function initDatabase() {
     if (count === 0) {
       console.log('Database is empty on start — auto-seeding demo evaluation accounts...');
       const seedDatabase = require('./seed');
-      await seedDatabase(db);
+      await seedDatabase(rawDb, { skipClear: true });
     } else {
       console.log(`Database already populated with ${count} users. Seeding skipped.`);
     }
@@ -111,6 +155,9 @@ async function initDatabase() {
 }
 
 function ensureInitialized() {
+  if (configError) {
+    return Promise.reject(configError);
+  }
   if (!initPromise) {
     initPromise = initDatabase().catch((err) => {
       initPromise = null; // Allow retry on subsequent request
@@ -120,37 +167,9 @@ function ensureInitialized() {
   return initPromise;
 }
 
-// Trigger background initialization
-ensureInitialized().catch((err) => {
-  console.warn('Initial schema setup will retry on first incoming query:', err.message);
-});
-
-// Normalized Statement Wrapper for compatibility with both async and prepare-style queries
+// Normalized Statement Wrapper for route handlers
 function prepare(sql) {
-  return {
-    async get(...params) {
-      await ensureInitialized();
-      const args = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
-      const res = await client.execute({ sql, args });
-      if (!res.rows || res.rows.length === 0) return null;
-      return { ...res.rows[0] };
-    },
-    async all(...params) {
-      await ensureInitialized();
-      const args = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
-      const res = await client.execute({ sql, args });
-      return res.rows.map((row) => ({ ...row }));
-    },
-    async run(...params) {
-      await ensureInitialized();
-      const args = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
-      const res = await client.execute({ sql, args });
-      return {
-        changes: Number(res.rowsAffected || 0),
-        lastInsertRowid: Number(res.lastInsertRowid || 0)
-      };
-    }
-  };
+  return createStatement(client, sql, ensureInitialized);
 }
 
 const db = {

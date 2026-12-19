@@ -49,7 +49,7 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error('Unhandled Server Error:', err);
   res.status(err.status || 500).json({
-    error: 'Internal Server Error',
+    error: err.message || 'Internal Server Error',
     message: err.message || 'An unexpected server error occurred'
   });
 });

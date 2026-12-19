@@ -6,25 +6,27 @@ function getDateOffset(daysOffset) {
   return d.toISOString().split('T')[0];
 }
 
-async function seedDatabase(customDb) {
+async function seedDatabase(customDb, options = {}) {
   const db = customDb || require('./db');
   console.log('Seeding Egg Trade database with demo accounts...');
 
-  // Ensure tables exist before seeding
+  // Ensure tables exist before seeding when invoked directly
   if (typeof db.ensureInitialized === 'function') {
-    // Already in initDatabase or called directly
+    await db.ensureInitialized();
   }
 
   // Clear existing data only when performing a manual re-seed
-  try {
-    await db.exec(`
-      DELETE FROM credit_ledger;
-      DELETE FROM orders;
-      DELETE FROM daily_prices;
-      DELETE FROM users;
-    `);
-  } catch (e) {
-    // If tables are empty or newly created, ignore
+  if (!options.skipClear) {
+    try {
+      await db.exec(`
+        DELETE FROM credit_ledger;
+        DELETE FROM orders;
+        DELETE FROM daily_prices;
+        DELETE FROM users;
+      `);
+    } catch (e) {
+      // If tables are empty or newly created, ignore
+    }
   }
 
   const ownerSalt = bcrypt.genSaltSync(10);

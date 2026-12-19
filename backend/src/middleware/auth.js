@@ -3,13 +3,24 @@ const db = require('../db');
 
 const isProduction = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
 
-// Enforce JWT_SECRET strictly from environment variables in production, with no hardcoded fallback
-if (isProduction && !process.env.JWT_SECRET) {
-  console.error('FATAL CONFIGURATION ERROR: JWT_SECRET environment variable is missing in production!');
-  throw new Error('JWT_SECRET environment variable is strictly required in production.');
+/**
+ * Retrieves JWT signing secret.
+ * Strictly requires process.env.JWT_SECRET in production with no hardcoded fallback.
+ */
+function getJwtSecret() {
+  if (process.env.JWT_SECRET) {
+    return process.env.JWT_SECRET;
+  }
+  if (isProduction) {
+    console.error('FATAL CONFIGURATION ERROR: JWT_SECRET environment variable is missing in production!');
+    const err = new Error(
+      'JWT_SECRET environment variable is missing in production. Add JWT_SECRET in Vercel Project Settings > Environment Variables, then redeploy.'
+    );
+    err.status = 500;
+    throw err;
+  }
+  return 'egg-trade-secret-key-super-secure-2026';
 }
-
-const JWT_SECRET = process.env.JWT_SECRET || 'egg-trade-secret-key-super-secure-2026';
 
 async function verifyToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -23,8 +34,15 @@ async function verifyToken(req, res, next) {
   }
 
   const token = parts[1];
+  let secret;
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
+    secret = getJwtSecret();
+  } catch (err) {
+    return next(err);
+  }
+
+  try {
+    const decoded = jwt.verify(token, secret);
     const user = await db.prepare('SELECT id, name, phone, email, address, role FROM users WHERE id = ?').get(decoded.id);
     if (!user) {
       return res.status(401).json({ error: 'User associated with token no longer exists' });
@@ -51,7 +69,7 @@ function requireUser(req, res, next) {
 }
 
 module.exports = {
-  JWT_SECRET,
+  getJwtSecret,
   verifyToken,
   requireOwner,
   requireUser
